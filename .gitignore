@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+.env
+.build/
+dist/
+build/
+
+# OS/Editor
+.DS_Store
+.vscode/
+!.vscode/tasks.json
+!.vscode/launch.json
+
+# Logs
+logs/
+*.log
+
+# Misc
+.ipynb_checkpoints/
+

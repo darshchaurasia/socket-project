@@ -1,0 +1,3 @@
+# Keep dependencies minimal per spec; standard library suffices for scaffolding.
+# Add runtime deps only if the PDF explicitly requires them.
+
