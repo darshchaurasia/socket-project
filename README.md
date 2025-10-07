@@ -17,5 +17,5 @@ Dev quickstart:
 3) Install deps: `pip install -r requirements.txt`
 
 Run tasks:
-- Use VS Code/Cursor “Run Task” to open Manager/Disk/User terminals (placeholders for now).
+- Use VS Code “Run Task” to open Manager/Disk/User terminals (placeholders for now).
 
