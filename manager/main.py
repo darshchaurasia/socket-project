@@ -100,6 +100,8 @@ state_lock = threading.RLock()
 users: Dict[str, Dict[str, Any]] = {}
 disks: Dict[str, Dict[str, Any]] = {}
 dsss: Dict[str, Dict[str, Any]] = {}
+files: Dict[str, Dict[str, Any]] = {}  # dss_name -> {file_name -> {size, owner}}
+read_operations: Dict[str, Dict[str, Any]] = {}  # dss_name -> {user_name -> {file_name, ...}}
 
 
 def send_reply(sock: socket.socket, addr: Tuple[str, int], payload: Dict[str, Any]) -> None:
@@ -132,6 +134,22 @@ def handle_message(sock: socket.socket, data: bytes, addr: Tuple[str, int]) -> N
         reply = handle_deregister_user(msg, addr)
     elif cmd == "deregister-disk":
         reply = handle_deregister_disk(msg, addr)
+    elif cmd == "ls":
+        reply = handle_ls(msg, addr)
+    elif cmd == "copy":
+        reply = handle_copy(msg, addr)
+    elif cmd == "copy-complete":
+        reply = handle_copy_complete(msg, addr)
+    elif cmd == "read":
+        reply = handle_read(msg, addr)
+    elif cmd == "read-complete":
+        reply = handle_read_complete(msg, addr)
+    elif cmd == "disk-failure":
+        reply = handle_disk_failure(msg, addr)
+    elif cmd == "recovery-complete":
+        reply = handle_recovery_complete(msg, addr)
+    elif cmd == "decommission-dss":
+        reply = handle_decommission_dss(msg, addr)
     else:
         reply = {"status": "FAILURE", "reason": f"unknown cmd {cmd}"}
 
@@ -203,6 +221,8 @@ def handle_configure_dss(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str
             disks[dn]["state"] = "InDSS"
             disks[dn]["dss"] = dss_name
         dsss[dss_name] = {"n": n, "striping_unit": striping_unit, "disks": chosen}
+        files[dss_name] = {}  # Initialize file storage for this DSS
+        read_operations[dss_name] = {}  # Initialize read operations tracking
         print(f"[manager] configured DSS {dss_name} n={n} su={striping_unit} disks={chosen}")
         return {"status": "SUCCESS", "dss_name": dss_name, "n": n, "striping_unit": striping_unit, "disks": chosen}
 
@@ -228,6 +248,255 @@ def handle_deregister_disk(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[s
         del disks[name]
         print(f"[manager] deregistered disk {name}")
         return {"status": "SUCCESS"}
+
+
+def handle_ls(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str, Any]:
+    with state_lock:
+        if not dsss:
+            return {"status": "FAILURE", "reason": "no DSSs configured"}
+        
+        result = []
+        for dss_name, dss_info in dsss.items():
+            dss_entry = {
+                "dss_name": dss_name,
+                "n": dss_info["n"],
+                "striping_unit": dss_info["striping_unit"],
+                "disks": dss_info["disks"],
+                "files": []
+            }
+            
+            # Add file information for this DSS
+            if dss_name in files:
+                for file_name, file_info in files[dss_name].items():
+                    dss_entry["files"].append({
+                        "file_name": file_name,
+                        "file_size": file_info["size"],
+                        "owner": file_info["owner"]
+                    })
+            
+            result.append(dss_entry)
+        
+        print(f"[manager] ls request from {addr[0]}:{addr[1]} - returning {len(result)} DSSs")
+        return {"status": "SUCCESS", "dsss": result}
+
+
+def handle_copy(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str, Any]:
+    file_name = msg.get("file_name")
+    file_size = msg.get("file_size")
+    owner = msg.get("owner")
+    
+    with state_lock:
+        if not file_name or not isinstance(file_size, int) or not owner:
+            return {"status": "FAILURE", "reason": "missing/invalid fields"}
+        
+        if not dsss:
+            return {"status": "FAILURE", "reason": "no DSSs configured"}
+        
+        # Select a DSS for the user to store the file
+        # For simplicity, select the first available DSS
+        selected_dss = None
+        for dss_name in dsss.keys():
+            selected_dss = dss_name
+            break
+        
+        if not selected_dss:
+            return {"status": "FAILURE", "reason": "no DSS available"}
+        
+        dss_info = dsss[selected_dss]
+        disk_info = []
+        
+        # Build disk information for the selected DSS
+        for disk_name in dss_info["disks"]:
+            disk_data = disks[disk_name]
+            disk_info.append({
+                "disk_name": disk_name,
+                "ip": disk_data["ip"],
+                "c_port": disk_data["c_port"]
+            })
+        
+        print(f"[manager] copy request from {owner} for {file_name} ({file_size} bytes) -> DSS {selected_dss}")
+        return {
+            "status": "SUCCESS",
+            "dss_name": selected_dss,
+            "n": dss_info["n"],
+            "striping_unit": dss_info["striping_unit"],
+            "disks": disk_info
+        }
+
+
+def handle_copy_complete(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str, Any]:
+    dss_name = msg.get("dss_name")
+    file_name = msg.get("file_name")
+    file_size = msg.get("file_size")
+    owner = msg.get("owner")
+    
+    with state_lock:
+        if not dss_name or not file_name or not isinstance(file_size, int) or not owner:
+            return {"status": "FAILURE", "reason": "missing/invalid fields"}
+        
+        if dss_name not in files:
+            return {"status": "FAILURE", "reason": "DSS not found"}
+        
+        # Add file to DSS directory
+        files[dss_name][file_name] = {"size": file_size, "owner": owner}
+        print(f"[manager] copy-complete: {file_name} ({file_size} bytes) by {owner} on DSS {dss_name}")
+        return {"status": "SUCCESS"}
+
+
+def handle_read(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str, Any]:
+    dss_name = msg.get("dss_name")
+    file_name = msg.get("file_name")
+    user_name = msg.get("user_name")
+    
+    with state_lock:
+        if not dss_name or not file_name or not user_name:
+            return {"status": "FAILURE", "reason": "missing fields"}
+        
+        if dss_name not in dsss:
+            return {"status": "FAILURE", "reason": "DSS not found"}
+        
+        if dss_name not in files or file_name not in files[dss_name]:
+            return {"status": "FAILURE", "reason": "file not found"}
+        
+        file_info = files[dss_name][file_name]
+        if file_info["owner"] != user_name:
+            return {"status": "FAILURE", "reason": "not file owner"}
+        
+        # Check if this user has read operations in progress
+        if dss_name in read_operations and user_name in read_operations[dss_name]:
+            return {"status": "FAILURE", "reason": "read operations in progress"}
+        
+        # Track this read operation
+        if dss_name not in read_operations:
+            read_operations[dss_name] = {}
+        read_operations[dss_name][user_name] = {"file_name": file_name}
+        
+        dss_info = dsss[dss_name]
+        disk_info = []
+        
+        # Build disk information for the DSS
+        for disk_name in dss_info["disks"]:
+            disk_data = disks[disk_name]
+            disk_info.append({
+                "disk_name": disk_name,
+                "ip": disk_data["ip"],
+                "c_port": disk_data["c_port"]
+            })
+        
+        print(f"[manager] read request from {user_name} for {file_name} on DSS {dss_name}")
+        return {
+            "status": "SUCCESS",
+            "file_size": file_info["size"],
+            "dss_name": dss_name,
+            "n": dss_info["n"],
+            "striping_unit": dss_info["striping_unit"],
+            "disks": disk_info
+        }
+
+
+def handle_read_complete(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str, Any]:
+    dss_name = msg.get("dss_name")
+    user_name = msg.get("user_name")
+    
+    with state_lock:
+        if not dss_name or not user_name:
+            return {"status": "FAILURE", "reason": "missing fields"}
+        
+        if dss_name not in read_operations or user_name not in read_operations[dss_name]:
+            return {"status": "FAILURE", "reason": "read operation not found"}
+        
+        # Remove the read operation
+        del read_operations[dss_name][user_name]
+        if not read_operations[dss_name]:
+            del read_operations[dss_name]
+        
+        print(f"[manager] read-complete: {user_name} finished reading from DSS {dss_name}")
+        return {"status": "SUCCESS"}
+
+
+def handle_disk_failure(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str, Any]:
+    dss_name = msg.get("dss_name")
+    
+    with state_lock:
+        if not dss_name:
+            return {"status": "FAILURE", "reason": "missing dss_name"}
+        
+        if dss_name not in dsss:
+            return {"status": "FAILURE", "reason": "DSS not found"}
+        
+        # Disk failure is allowed even during read operations
+        # (This simulates a real disk failure scenario)
+        
+        dss_info = dsss[dss_name]
+        disk_info = []
+        
+        # Build disk information for the DSS
+        for disk_name in dss_info["disks"]:
+            disk_data = disks[disk_name]
+            disk_info.append({
+                "disk_name": disk_name,
+                "ip": disk_data["ip"],
+                "c_port": disk_data["c_port"]
+            })
+        
+        print(f"[manager] disk-failure request for DSS {dss_name}")
+        return {
+            "status": "SUCCESS",
+            "dss_name": dss_name,
+            "n": dss_info["n"],
+            "striping_unit": dss_info["striping_unit"],
+            "disks": disk_info
+        }
+
+
+def handle_recovery_complete(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str, Any]:
+    dss_name = msg.get("dss_name")
+    
+    with state_lock:
+        if not dss_name:
+            return {"status": "FAILURE", "reason": "missing dss_name"}
+        
+        if dss_name not in dsss:
+            return {"status": "FAILURE", "reason": "DSS not found"}
+        
+        # Clear any pending read operations after recovery
+        if dss_name in read_operations:
+            del read_operations[dss_name]
+        
+        print(f"[manager] recovery-complete: DSS {dss_name} recovered from disk failure")
+        return {"status": "SUCCESS"}
+
+
+def handle_decommission_dss(msg: Dict[str, Any], addr: Tuple[str, int]) -> Dict[str, Any]:
+    dss_name = msg.get("dss_name")
+    
+    with state_lock:
+        if not dss_name:
+            return {"status": "FAILURE", "reason": "missing dss_name"}
+        
+        if dss_name not in dsss:
+            return {"status": "FAILURE", "reason": "DSS not found"}
+        
+        dss_info = dsss[dss_name]
+        disk_info = []
+        
+        # Build disk information for the DSS
+        for disk_name in dss_info["disks"]:
+            disk_data = disks[disk_name]
+            disk_info.append({
+                "disk_name": disk_name,
+                "ip": disk_data["ip"],
+                "c_port": disk_data["c_port"]
+            })
+        
+        print(f"[manager] decommission-dss request for DSS {dss_name}")
+        return {
+            "status": "SUCCESS",
+            "dss_name": dss_name,
+            "n": dss_info["n"],
+            "striping_unit": dss_info["striping_unit"],
+            "disks": disk_info
+        }
 
 
 if __name__ == "__main__":

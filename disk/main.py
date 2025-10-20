@@ -83,7 +83,7 @@ def c_port_loop(name: str, sock: socket.socket, stop_event: threading.Event) -> 
         if readable:
             try:
                 data, addr = sock.recvfrom(4096)
-                print(f"[{role}:{name}] recv c-port from {addr[0]}:{addr[1]} bytes={len(data)}")
+                handle_c_port_message(sock, data, addr, name)
             except BlockingIOError:
                 pass
         now = time.time()
@@ -198,6 +198,133 @@ def main() -> None:
     m_sock.close()
     c_sock.close()
     print(f"[disk:{args.name}] shutdown complete")
+
+
+# -------------------- Disk Storage System --------------------
+
+# Global storage for this disk process
+storage_lock = threading.RLock()
+storage: Dict[str, Dict[str, Dict[int, Dict[str, bytes]]]] = {}  # dss_name -> file_name -> stripe_idx -> {block_type: data}
+
+
+def handle_c_port_message(sock: socket.socket, data: bytes, addr: Tuple[str, int], disk_name: str) -> None:
+    """Handle messages received on the command port."""
+    now = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    try:
+        msg = json.loads(data.decode("utf-8"))
+    except Exception as exc:
+        print(f"[disk:{disk_name}] {now} invalid json from {addr}: {exc}")
+        return
+
+    cmd = msg.get("cmd")
+    if not cmd:
+        print(f"[disk:{disk_name}] {now} missing cmd from {addr}")
+        return
+
+    print(f"[disk:{disk_name}] {now} recv c-port cmd={cmd} from {addr[0]}:{addr[1]}")
+
+    if cmd == "write-block":
+        reply = handle_write_block(msg, addr, disk_name)
+    elif cmd == "read-block":
+        reply = handle_read_block(msg, addr, disk_name)
+    elif cmd == "fail":
+        reply = handle_fail(msg, addr, disk_name)
+    elif cmd == "decommission":
+        reply = handle_decommission(msg, addr, disk_name)
+    else:
+        reply = {"status": "FAILURE", "reason": f"unknown cmd {cmd}"}
+
+    send_reply(sock, addr, reply)
+
+
+def send_reply(sock: socket.socket, addr: Tuple[str, int], payload: Dict[str, Any]) -> None:
+    """Send a reply message."""
+    try:
+        sock.sendto(json.dumps(payload).encode("utf-8"), addr)
+    except Exception as exc:
+        print(f"[disk] send error to {addr}: {exc}")
+
+
+def handle_write_block(msg: Dict[str, Any], addr: Tuple[str, int], disk_name: str) -> Dict[str, Any]:
+    """Handle write-block command."""
+    dss_name = msg.get("dss_name")
+    file_name = msg.get("file_name")
+    stripe_idx = msg.get("stripe_idx")
+    block_type = msg.get("block_type")
+    block_data_hex = msg.get("block_data")
+    
+    with storage_lock:
+        if not all([dss_name, file_name, stripe_idx is not None, block_type, block_data_hex]):
+            return {"status": "FAILURE", "reason": "missing fields"}
+        
+        try:
+            block_data = bytes.fromhex(block_data_hex)
+        except ValueError:
+            return {"status": "FAILURE", "reason": "invalid block data"}
+        
+        # Initialize storage structure if needed
+        if dss_name not in storage:
+            storage[dss_name] = {}
+        if file_name not in storage[dss_name]:
+            storage[dss_name][file_name] = {}
+        if stripe_idx not in storage[dss_name][file_name]:
+            storage[dss_name][file_name][stripe_idx] = {}
+        
+        # Store the block
+        storage[dss_name][file_name][stripe_idx][block_type] = block_data
+        
+        print(f"[disk:{disk_name}] stored {block_type} block for {file_name} stripe {stripe_idx} on DSS {dss_name}")
+        return {"status": "SUCCESS"}
+
+
+def handle_read_block(msg: Dict[str, Any], addr: Tuple[str, int], disk_name: str) -> Dict[str, Any]:
+    """Handle read-block command."""
+    dss_name = msg.get("dss_name")
+    file_name = msg.get("file_name")
+    stripe_idx = msg.get("stripe_idx")
+    
+    with storage_lock:
+        if not all([dss_name, file_name, stripe_idx is not None]):
+            return {"status": "FAILURE", "reason": "missing fields"}
+        
+        # Check if the block exists
+        if (dss_name not in storage or 
+            file_name not in storage[dss_name] or 
+            stripe_idx not in storage[dss_name][file_name]):
+            return {"status": "FAILURE", "reason": "block not found"}
+        
+        # Find the block (could be data or parity)
+        stripe_blocks = storage[dss_name][file_name][stripe_idx]
+        if not stripe_blocks:
+            return {"status": "FAILURE", "reason": "no blocks in stripe"}
+        
+        # Return the first available block (in practice, you'd know which type to return)
+        block_type, block_data = next(iter(stripe_blocks.items()))
+        
+        print(f"[disk:{disk_name}] read {block_type} block for {file_name} stripe {stripe_idx} from DSS {dss_name}")
+        return {
+            "status": "SUCCESS",
+            "block_type": block_type,
+            "block_data": block_data.hex()
+        }
+
+
+def handle_fail(msg: Dict[str, Any], addr: Tuple[str, int], disk_name: str) -> Dict[str, Any]:
+    """Handle fail command - simulate disk failure by clearing all data."""
+    with storage_lock:
+        # Clear all storage for this disk
+        storage.clear()
+        print(f"[disk:{disk_name}] FAILED - all data cleared")
+        return {"status": "SUCCESS"}
+
+
+def handle_decommission(msg: Dict[str, Any], addr: Tuple[str, int], disk_name: str) -> Dict[str, Any]:
+    """Handle decommission command - clear all data."""
+    with storage_lock:
+        # Clear all storage for this disk
+        storage.clear()
+        print(f"[disk:{disk_name}] decommissioned - all data cleared")
+        return {"status": "SUCCESS"}
 
 
 if __name__ == "__main__":
